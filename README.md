@@ -45,6 +45,12 @@ The project uses Python with the following key dependencies:
 - vispy: 3D visualization
 - scikit-image: Feature detection (optional)
 
+ To create the required environment using conda, run:
+
+ ```bash
+ conda env create -f requirements.yml
+ ```
+ 
 See `requirements.yml` for the complete list of dependencies.
 
 ## Project Structure
