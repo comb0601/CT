@@ -6,12 +6,17 @@ A comprehensive suite of tools for X-ray/CT imaging, reconstruction, and geometr
 
 ### 1. VX3D
 3D visualization tool for volumetric data.
+
+![VX3D Interface](images/VX3D.png)
+
 - Volume rendering and visualization
 - Oblique reslicing capabilities
 - Interactive display using PyQt5 and vispy
 
 ### 2. VXRE (X-Ray Reconstruction Engine)
 CT/X-ray reconstruction software with advanced processing capabilities.
+
+![VXRE Interface](images/VXRE.png)
 
 Features:
 - Raw image data loading and processing
@@ -27,6 +32,8 @@ Features:
 
 ### 3. VXREGC (Geometry Calibration)
 Geometric calibration tools for X-ray imaging systems.
+
+![VXREGC Interface](images/VXREGC.png)
 
 Features:
 - Automated bead detection and analysis
