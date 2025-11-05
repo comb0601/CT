@@ -1,0 +1,10 @@
+ObjectType = Image
+NDims = 3
+DimSize = 512 512 512
+ElementSpacing = 0.2 0.2 0.2
+Position = 0 0 0
+TransformMatrix = 1 0 0 0 1 0 0 0 1
+BinaryData = True
+BinaryDataByteOrderMSB = False
+ElementType = MET_USHORT
+ElementDataFile = phantom_recon.raw

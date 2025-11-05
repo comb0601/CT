@@ -1,0 +1,5 @@
+DimSize = 512 512 512
+ElementType = MET_USHORT
+HeaderSize = -1
+ElementSpacing = 0.2 0.2 0.2
+ElementDataFile = VXRE_512_0.2.raw
