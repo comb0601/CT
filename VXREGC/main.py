@@ -2,19 +2,15 @@ from __future__ import annotations
 import os, sys, io, csv, re, math, time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Callable
-from scipy.optimize import minimize
-from typing import Tuple
-
-try:
-    from scipy.optimize import least_squares
-    _HAS_SCIPY = True
-except Exception:
-    _HAS_SCIPY = False
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import numpy as np
-import cv2
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+
+
+import numpy as np
+import cv2
+import torch
+
+
 
 # ---------------- PyQt6 ----------------
 try:
@@ -218,31 +214,8 @@ class RawListStack(RawStack):
     def filename(self, idx: int) -> str:
         return self.files[idx]
 
-# ---------------- Optional LoG Detector ----------------
 
-class BallDetector:
-    def __init__(self): self.last_sigma = 2.0
-    def detect(self, img: np.ndarray, feature_size_px: float, threshold_val: int) -> np.ndarray:
-        im = img.astype(np.float32)
-        im = (im - im.min()) / max(1e-8, im.max() - im.min())
-        if blob_log is not None:
-            pct = float(np.clip(threshold_val, 1, 100))
-            thresh = float(np.percentile(im, 100.0 - pct))
-            min_sigma = max(0.5, feature_size_px / 6.0)
-            max_sigma = max(min_sigma + 0.1, feature_size_px / 2.0)
-            blobs = blob_log(im, min_sigma=min_sigma, max_sigma=max_sigma,
-                             num_sigma=8, threshold=thresh, overlap=0.5)
-            if blobs.size:
-                pts = blobs[:, :2][:, ::-1]; self.last_sigma = float(np.mean(blobs[:, 2]))
-            else: pts = np.zeros((0, 2), float)
-        else:
-            thr = np.percentile(im, 100 - threshold_val)
-            ys, xs = np.where(im >= thr)
-            pts = np.stack([xs, ys], axis=1)
-            if pts.shape[0] > 2000: pts = pts[::int(pts.shape[0] / 2000) + 1]
-        return pts
-
-# ---------------- Calibration (lightweight fallback) ----------------
+# ---------------- Calibration ----------------
 
 class CalibrationResult:
     def __init__(self):
@@ -253,14 +226,7 @@ class CalibrationResult:
         self.detector_roll_deg = 0.0  # NEW
         self.calib_loss = 0.0; self.uncalib_curve = None; self.calib_curve = None
 
-
-
-
-import torch
-import numpy as np
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-class ExtendedPerFrameOptimizer:
+class PerFrameOptimizer:
     """Optimizes 9 parameters per frame using batched PyTorch optimization"""
     
     def __init__(self, pts_3d, detections_2d, base_geometry, n_workers=4, verbose=False, 
@@ -276,10 +242,10 @@ class ExtendedPerFrameOptimizer:
         self.use_scheduler = use_scheduler
         
         # Prepare batched 2D detections (no masking needed!)
-        self.batched_detections = self._prepare_batched_detections()
+        self.batched_detections = self.prepare_batched_detections()
         
         # Initialize parameters for all frames [n_frames, 9]
-        self.params = self._initialize_params()
+        self.params = self.initialize_params()
         self.optimizer = torch.optim.Adam([self.params], lr=self.lr)
         self.scheduler = torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=3000, gamma=0.5) if use_scheduler else None
         self.losses = []
@@ -293,7 +259,7 @@ class ExtendedPerFrameOptimizer:
         self.detector_width = self.base_geom.get('detector_width', 2500)   # pixels
         self.detector_height = self.base_geom.get('detector_height', 1200)  # pixels
 
-    def _prepare_batched_detections(self):
+    def prepare_batched_detections(self):
         """Convert detections into batched tensor [n_frames, n_points, 2]"""
         # All frames have same number of detections - just stack!
         batched = torch.stack([
@@ -303,7 +269,7 @@ class ExtendedPerFrameOptimizer:
         
         return batched
     
-    def _initialize_params(self):
+    def initialize_params(self):
         """
         Initialize calibration parameters for all frames
         
@@ -356,7 +322,7 @@ class ExtendedPerFrameOptimizer:
         
         # Project 3D points for ALL frames at once
         # Output: [n_frames, n_points, 2]
-        projected = self._project_batched(
+        projected = self.project_batched(
             pts_3d, sod, sdd, gantry_angle, inplane_angle, outofplane_angle,
             det_offset_x, det_offset_y, src_offset_x, src_offset_y
         )
@@ -373,7 +339,7 @@ class ExtendedPerFrameOptimizer:
     
 
 
-    def _project_batched(self, pts_3d, sod, sdd, gantry_angle, inplane_angle, 
+    def project_batched(self, pts_3d, sod, sdd, gantry_angle, inplane_angle, 
                         outofplane_angle, det_offset_x, det_offset_y, 
                         src_offset_x, src_offset_y):
         """
@@ -423,6 +389,11 @@ class ExtendedPerFrameOptimizer:
         
         # ============================================================
         # Step 2: Gantry rotation (3D, Y-axis)
+        '''
+           [ cos θ   0  -sin θ ] [ x ]
+           [   0     1    0    ] [ y ]
+           [ sin θ   0   cos θ ] [ z ]
+        '''
         # ============================================================
         x_r = x_shifted * cos_g - z_shifted * sin_g
         z_r = x_shifted * sin_g + z_shifted * cos_g
@@ -435,6 +406,19 @@ class ExtendedPerFrameOptimizer:
         # 기본: U = [1,0,0], V = [0,1,0], Normal = [0,0,1]
         
         # InPlane rotation (Z-axis) - U, V 함께 회전
+        '''
+        R_z(θ) = [ cos θ  -sin θ   0 ]
+                [ sin θ   cos θ   0 ]
+                [   0       0     1 ]
+
+        [ U_x ]   [ cos θ  -sin θ   0 ] [ 1 ]   [ cos θ  ]
+        [ U_y ] = [ sin θ   cos θ   0 ] [ 0 ] = [ sin θ  ]
+        [ U_z ]   [   0       0     1 ] [ 0 ]   [   0    ]
+
+        [ V_x ]   [ cos θ  -sin θ   0 ] [ 0 ]   [ -sin θ ]
+        [ V_y ] = [ sin θ   cos θ   0 ] [ 1 ] = [ cos θ  ]
+        [ V_z ]   [   0       0     1 ] [ 0 ]   [   0    ]
+        '''
         u_dir_x_after_i = cos_i
         u_dir_y_after_i = sin_i
         u_dir_z_after_i = torch.zeros_like(cos_i)
@@ -444,6 +428,19 @@ class ExtendedPerFrameOptimizer:
         v_dir_z_after_i = torch.zeros_like(cos_i)
         
         # OutOfPlane rotation (X-axis) - V만 기울어짐
+        '''
+        R_x(θ) = [ 1     0        0    ]
+                 [ 0   cos θ  -sin θ  ]
+                 [ 0   sin θ   cos θ  ]
+
+        [ U_x ]   [ 1     0        0   ] [ U_x_after_i ]   [ U_x_after_i   ]
+        [ U_y ] = [ 0   cos θ  -sin θ  ] [ U_y_after_i ] = [ U_y * cos θ    ]
+        [ U_z ]   [ 0   sin θ   cos θ  ] [      0      ]   [ U_y * sin θ    ]
+
+        [ V_x ]   [ 1     0        0    ] [ V_x_after_i ]   [ V_x_after_i         ]
+        [ V_y ] = [ 0   cos θ  -sin θ  ] [ V_y_after_i ] = [ V_y*cosθ - V_z*sinθ  ]
+        [ V_z ]   [ 0   sin θ   cos θ  ] [      0      ]   [ V_y*sinθ + V_z*cosθ  ]
+        '''
         u_dir_x = u_dir_x_after_i
         u_dir_y = u_dir_y_after_i * cos_o
         u_dir_z = u_dir_y_after_i * sin_o
@@ -539,7 +536,7 @@ class ExtendedPerFrameOptimizer:
             self.optimizer.step()
             
             # Apply constraints after optimization step
-            self._apply_constraints()
+            self.apply_constraints()
             
             if self.scheduler:
                 self.scheduler.step()
@@ -554,7 +551,7 @@ class ExtendedPerFrameOptimizer:
             
             self.iter += 1
     
-    def _apply_constraints(self):
+    def apply_constraints(self):
         """Apply physical constraints to parameters after optimization step"""
         with torch.no_grad():
             for frame_idx in range(self.n_frames):
@@ -626,99 +623,6 @@ class ExtendedPerFrameOptimizer:
         self.run(progress_callback=progress_callback)
         return self.save_params("calibration_results.npy")
 
-def project_3d_to_2d(x, y, z, angle_rad, calib):
-    """Rotate about Z by system_roll, then about Y by angle_rad, pinhole project, apply detector-roll in-plane."""
-    # system roll (about Z)
-    sr = math.radians(float(calib.get("system_roll_deg", 0.0)))
-    c_sr, s_sr = math.cos(sr), math.sin(sr)
-    xs = x * c_sr - y * s_sr
-    ys = x * s_sr + y * c_sr
-    zs = z
-
-    # gantry yaw (about Y)
-    ca = math.cos(angle_rad); sa = math.sin(angle_rad)
-    xr = xs * ca - zs * sa
-    zr = xs * sa + zs * ca
-    yr = ys
-
-    # pinhole
-    SOD = float(calib["mean_SOD"]); SDD = float(calib["mean_SDD"])
-    dz = zr + SOD
-    if dz <= 1e-9:
-        return float("nan"), float("nan")
-    t = SDD / dz
-    u_mm = xr * t
-    v_mm = yr * t
-
-    # mm→px (origin at detector center)
-    ppx = float(calib["pixel_pitch_x"]); ppy = float(calib["pixel_pitch_y"])
-    u_rel = u_mm / ppx
-    v_rel = -v_mm / ppy
-
-    # detector roll (in-plane)
-    dr = math.radians(float(calib.get("detector_roll_deg", 0.0)))
-    c_dr, s_dr = math.cos(dr), math.sin(dr)
-    u_rel2 = c_dr * u_rel - s_dr * v_rel
-    v_rel2 = s_dr * u_rel + c_dr * v_rel
-
-    # translate to pixel coordinates (center + offsets)
-    cx = float(calib["detector_width"])  * 0.5 + float(calib["mean_detector_offsetX"])
-    cy = float(calib["detector_height"]) * 0.5 + float(calib["mean_detector_offsetY"])
-    return u_rel2 + cx, v_rel2 + cy
-
-def project_points_yaw_batch(points_xyz_mm, angles_rad, calib):
-
-    P = np.asarray(points_xyz_mm, dtype=np.float64)    # [K,3]
-    angles_rad = np.asarray(angles_rad, dtype=np.float64)  # [T]
-    T = angles_rad.shape[0]; K = P.shape[0]
-
-    # system roll (about Z) on 3D points
-    sr = np.radians(float(calib.get("system_roll_deg", 0.0)))
-    c_sr, s_sr = np.cos(sr), np.sin(sr)
-    x0 = c_sr * P[:,0] - s_sr * P[:,1]
-    y0 = s_sr * P[:,0] + c_sr * P[:,1]
-    z0 = P[:,2]
-
-    x = x0[None, :]            # [1,K]
-    y = y0[None, :]
-    z = z0[None, :]
-    ang = angles_rad[:, None]  # [T,1]
-    ca, sa = np.cos(ang), np.sin(ang)
-
-    # yaw (about Y)
-    xr = x * ca - z * sa
-    zr = x * sa + z * ca
-    yr = np.broadcast_to(y, xr.shape)
-
-    # pinhole
-    SOD = float(calib["mean_SOD"]); SDD = float(calib["mean_SDD"])
-    dz = zr + SOD
-    t = np.where(dz > 1e-9, SDD / dz, np.nan)
-
-    u_mm = xr * t
-    v_mm = yr * t
-
-    # mm→px (origin at detector center)
-    ppx = float(calib["pixel_pitch_x"]); ppy = float(calib["pixel_pitch_y"])
-    u_rel = u_mm / ppx
-    v_rel = -v_mm / ppy
-
-    # detector roll (in-plane)
-    dr = np.radians(float(calib.get("detector_roll_deg", 0.0)))
-    c_dr, s_dr = np.cos(dr), np.sin(dr)
-    u_rel2 = c_dr * u_rel - s_dr * v_rel
-    v_rel2 = s_dr * u_rel + c_dr * v_rel
-
-    # translate to pixel coordinates
-    cx = float(calib["detector_width"])  * 0.5 + float(calib["mean_detector_offsetX"])
-    cy = float(calib["detector_height"]) * 0.5 + float(calib["mean_detector_offsetY"])
-    out = np.empty((T, K, 2), dtype=np.float32)
-    out[..., 0] = u_rel2 + cx
-    out[..., 1] = v_rel2 + cy
-    return out
-
-
-
 # ---------------- Matplotlib Canvases ----------------
 
 class ImageCanvas(FigureCanvas):
@@ -768,27 +672,7 @@ class TrackingCanvas(FigureCanvas):
         ax.legend(handles, labels, fontsize=8, frameon=True, loc="center", ncol=2, framealpha=0.9)
         self.figure.tight_layout(); self.draw_idle()
 
-# ---------------- Workers ----------------
-
-class DetectAllWorker(QThread):
-    progress = pyqtSignal(int, int); finished = pyqtSignal(int, int); message = pyqtSignal(str)
-    def __init__(self, stack: RawStack, detector: BallDetector, feature_size_px: float, threshold_val: int):
-        super().__init__(); self.stack=stack; self.detector=detector
-        self.feature_size_px=feature_size_px; self.threshold_val=threshold_val
-        self.stop_flag=False; self.detections: List[np.ndarray]=[]
-    def run(self):
-        ok=0; total=self.stack.spec.count
-        for i in range(total):
-            if self.stop_flag: break
-            try:
-                img=self.stack.read(i)
-                pts=self.detector.detect(img,self.feature_size_px,self.threshold_val)
-                self.detections.append(pts); cnt=int(pts.shape[0])
-                if cnt!=10: self.message.emit(f"Projection #{i+1}: {cnt} ball(s) detected")
-                self.progress.emit(i,cnt); ok+=1
-            except Exception as e:
-                self.message.emit(f"[LoG] Error in frame {i+1}: {e}"); self.detections.append(np.array([]))
-        self.finished.emit(ok,total)
+# ---------------- Ball Detector ----------------
 
 class BeadsDetectAllCVWorker(QThread):
     progress = pyqtSignal(int, int); frame_done = pyqtSignal(int, object)
@@ -1097,7 +981,6 @@ class VXREGCMainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("VXRE GC"); self.setGeometry(100,100,1400,900)
         self.stack: Optional[RawStack] = None
-        self.detector = BallDetector()
         self.detections: List[np.ndarray] = []
         self.detections_tracked: Optional[List[np.ndarray]] = None
         self.current_frame = 0
@@ -1134,9 +1017,7 @@ class VXREGCMainWindow(QMainWindow):
         a = QAction("Load Raw File(s)", self); a.triggered.connect(self.load_raw_files); menubar.addAction(a)
         a = QAction("Load Init File", self); a.triggered.connect(self.load_init_file); menubar.addAction(a)
         a = QAction("Export Geo Data", self); a.triggered.connect(self.export_9param_results); menubar.addAction(a)
-        a = QAction("Run Calibration", self); a.triggered.connect(self.run_extended_per_frame_calibration); menubar.addAction(a)
-        tools = menubar.addMenu("Tools")
-        a = QAction("Detect All (LoG)", self); a.triggered.connect(self.detect_all_log); tools.addAction(a)
+        a = QAction("Run Calibration", self); a.triggered.connect(self.run_calibration); menubar.addAction(a)
         a = QAction("Load 3D Beads CSV", self); a.triggered.connect(self.load_3d_beads_csv); menubar.addAction(a)
         a = QAction("Load 2D Beads CSV", self); a.triggered.connect(self.load_2d_beads_csv); menubar.addAction(a)
 
@@ -1235,7 +1116,7 @@ class VXREGCMainWindow(QMainWindow):
     def _normalize_for_display(self, img: np.ndarray) -> np.ndarray:
         im=img.astype(np.float32); mn=float(im.min()); mx=float(im.max())
         return (im-mn)/(mx-mn) if mx>mn else np.zeros_like(im)
-    def _render_frame_canvas_only(self, idx: int):
+    def render_frame_canvas_only(self, idx: int):
         if not self.stack or idx>=self.stack.spec.count: return
         try:
             img=self.stack.read(idx); img_norm=self._normalize_for_display(img)
@@ -1331,7 +1212,7 @@ class VXREGCMainWindow(QMainWindow):
             self.frame_slider.setMinimum(0); self.frame_slider.setMaximum(self.stack.spec.count-1); self.frame_slider.setValue(0)
             self.frame_slider.blockSignals(False)
             self.frame_label.setText(f"Frame: 1 / {self.stack.spec.count}")
-            self._render_frame_canvas_only(0)
+            self.render_frame_canvas_only(0)
 
         except Exception as e:
             QMessageBox.critical(self,"Error",f"Failed to load INI:\n{str(e)}")
@@ -1373,14 +1254,14 @@ class VXREGCMainWindow(QMainWindow):
             self.frame_slider.setMinimum(0); self.frame_slider.setMaximum(spec.count-1); self.frame_slider.setValue(0)
             self.frame_slider.blockSignals(False)
             self.frame_label.setText(f"Frame: 1 / {spec.count}")
-            self._render_frame_canvas_only(0)
+            self.render_frame_canvas_only(0)
         except Exception as e:
             QMessageBox.critical(self, "Raw Load Error", f"Failed to load raw files:\n{e}")
 
     # ----- Navigation -----
     def on_frame_slider_change(self, value):
         if not self.stack: return
-        self.current_frame=int(value); self._render_frame_canvas_only(self.current_frame)
+        self.current_frame=int(value); self.render_frame_canvas_only(self.current_frame)
         self.frame_label.setText(f"Frame: {self.current_frame+1} / {self.stack.spec.count}")
 
     # ----- Feature/Threshold UI -----
@@ -1397,18 +1278,6 @@ class VXREGCMainWindow(QMainWindow):
             if hasattr(self,"log_worker") and self.log_worker is self.active_worker: self.log_worker.stop_flag=True
             self.left_pane.btn_stop.setEnabled(False)
 
-    # ----- Detect LoG (optional) -----
-    def detect_all_log(self):
-        if not self.stack: QMessageBox.warning(self,"No Data","Please load an INI file or raw files first"); return
-        if self.active_worker and self.active_worker.isRunning(): QMessageBox.information(self,"Busy","A detection is already running."); return
-        feature_size=self.left_pane.feature_slider.value(); threshold=self.left_pane.sp_threshold.value()
-        self.log_success10=0; self.log_total_processed=0
-        total=self.stack.spec.count; self.progress.setVisible(True); self.progress.setRange(0,total); self.progress.setValue(0)
-        self.progress.setFormat("LoG %p%  (%v/%m frames)"); self.left_pane.btn_stop.setEnabled(True)
-        self.log("Ball detection (LoG) started over all frames...")
-        self.log_worker=DetectAllWorker(self.stack,self.detector,feature_size,threshold)
-        self.log_worker.progress.connect(self.on_log_progress); self.log_worker.message.connect(self.log); self.log_worker.finished.connect(self.on_log_finished)
-        self.active_worker=self.log_worker; self.log_worker.start()
     def on_log_progress(self, frame_idx:int, count:int):
         self.progress.setValue(frame_idx+1); self.log_total_processed+=1
         if count==10: self.log_success10+=1
@@ -1416,8 +1285,8 @@ class VXREGCMainWindow(QMainWindow):
     def on_log_finished(self, ok:int, total:int):
         self.detections=self.log_worker.detections
         self.log(f"LoG detection finished: success(10) = {self.log_success10} / {self.log_total_processed}")
-        self._postprocess_plot_and_csv()
-        self._render_frame_canvas_only(self.current_frame)
+        self.postprocess_plot_and_csv()
+        self.render_frame_canvas_only(self.current_frame)
         self.progress.setVisible(False); self.statusBar().clearMessage(); self.left_pane.btn_stop.setEnabled(False); self.active_worker=None
 
     # ----- Detect CV (ALL frames) -----
@@ -1448,13 +1317,13 @@ class VXREGCMainWindow(QMainWindow):
     def on_cv_detection_finished(self, ok:int, total:int):
         if hasattr(self,"cv_worker"): self.detections=self.cv_worker.detections
         self.log(f"Detection finished: success(10) = {self.cv_success10} / {self.cv_total_processed}")
-        self._postprocess_plot_and_csv()
-        self._render_frame_canvas_only(self.current_frame)
+        self.postprocess_plot_and_csv()
+        self.render_frame_canvas_only(self.current_frame)
         self.progress.setVisible(False); self.statusBar().clearMessage()
         self.left_pane.btn_cv_detect.setEnabled(True); self.left_pane.btn_stop.setEnabled(False); self.active_worker=None
 
     # ----- Postprocess (tracking + graph + csv) -----
-    def _postprocess_plot_and_csv(self):
+    def postprocess_plot_and_csv(self):
         if not self.detections: return
         T = len(self.detections)
         start = self.left_pane.ds_init.value(); total = self.left_pane.ds_range.value()
@@ -1473,12 +1342,12 @@ class VXREGCMainWindow(QMainWindow):
         self.log(f"[tracking] frames with !=10 detections: {miss_frames}")
 
         try:
-            path = self._save_detected_csv(final_tracks)
+            path = self.save_detected_csv(final_tracks)
             self.log(f"Saved CSV: {path}")
         except Exception as e:
             self.log(f"CSV save error: {e}")
 
-    def _save_detected_csv(self, tracks: np.ndarray) -> str:
+    def save_detected_csv(self, tracks: np.ndarray) -> str:
         if not self.stack: raise RuntimeError("No stack loaded")
         T,K,_ = tracks.shape
         start = self.left_pane.ds_init.value(); total = self.left_pane.ds_range.value()
@@ -1655,12 +1524,8 @@ class VXREGCMainWindow(QMainWindow):
 
     # ----- Calibration / Export -----
 
-    def _angles_for_T(self, T: int) -> np.ndarray:
-        start = self.left_pane.ds_init.value()
-        total = self.left_pane.ds_range.value()
-        return np.linspace(start, start + total, T).astype(np.float32)
 
-    def _current_tracks_or_loaded(self) -> Optional[np.ndarray]:
+    def current_tracks_or_loaded(self) -> Optional[np.ndarray]:
         if self.loaded_2d_tracks is not None:
             return self.loaded_2d_tracks
         if self.detections_tracked is not None:
@@ -1676,161 +1541,10 @@ class VXREGCMainWindow(QMainWindow):
         return None
 
 
-    def _reproj_loss(self, p: np.ndarray, context: dict) -> Tuple[float, np.ndarray]:
-        """
-        VECTORIZED reprojection loss - 25-200x faster than loop version
-        """
-        p = np.asarray(p, dtype=np.float64).copy()
-        if p.size < 8:
-            p = np.concatenate([p, np.zeros(8 - p.size, dtype=np.float64)])
-        
-        # Early exit for bad parameters
-        if p[3] <= p[2] or p[2] < 10 or p[2] > 5000 or p[3] < 20 or p[3] > 20000:
-            return float("inf"), np.zeros(0, dtype=np.float32)
-        
-        tracks = context["tracks"]
-        beads3d = context["beads3d"]
-        H, W = context["H"], context["W"]
-        ppx, ppy = context["ppx"], context["ppy"]
-        
-        frames_num = tracks.shape[0]
-        
-        angles = np.linspace(p[4], p[4] + p[5], frames_num, dtype=np.float32)
-        angles_rad = np.deg2rad(angles)
-        
-        calib = {
-            "pixel_pitch_x": ppx, "pixel_pitch_y": ppy,
-            "mean_SOD": float(p[2]), "mean_SDD": float(p[3]),
-            "detector_width": W, "detector_height": H,
-            "mean_detector_offsetX": float(p[0]), 
-            "mean_detector_offsetY": float(p[1]),
-            "system_roll_deg": float(p[6]),
-            "detector_roll_deg": float(p[7]),
-        }
-        
-        try:
-            pred = project_points_yaw_batch(beads3d, angles_rad, calib)
-        except:
-            return float("inf"), np.zeros(0, dtype=np.float32)
-        
-        # VECTORIZED - No loops!
-        diffs = tracks - pred
-        distances = np.sqrt(np.sum(diffs**2, axis=2))
-        mask = np.isfinite(tracks).all(axis=2) & np.isfinite(pred).all(axis=2)
-        valid_distances = distances[mask]
-        
-        if valid_distances.size == 0:
-            return float("inf"), np.zeros(0, dtype=np.float32)
-        
-        return float(np.mean(valid_distances)), valid_distances.astype(np.float32)
-
-
 
     def run_calibration(self):
-        tracks = self._current_tracks_or_loaded()
-        if tracks is None:
-            QMessageBox.warning(self, "No 2D Tracks", "Run detection or load a 2D beads CSV first."); return
-        if self.beads_3d is None:
-            self.log("No 3D beads loaded — running lightweight centering calibration.")
-            geom = BaseGeometry(
-                rotating="scanner" if self.left_pane.rb_scanner.isChecked() else "object",
-                pixel_pitch_x=self.left_pane.ds_ppx.value(), pixel_pitch_y=self.left_pane.ds_ppy.value(),
-                initial_angle=self.left_pane.ds_init.value(), angular_range=self.left_pane.ds_range.value(),
-                sod=self.left_pane.ds_sod.value(), sdd=self.left_pane.ds_sdd.value(),
-                detector_offset_x=self.left_pane.ds_offx.value(), detector_offset_y=self.left_pane.ds_offy.value()
-            )
-
-            self.log(
-                f"Rotation Direction: {self.calib_result.rotation_dir}\n"
-                f"Angular Range: {self.calib_result.angular_range:.2f}°\n"
-                f"Mean SOD: {self.calib_result.mean_sod:.2f} mm\n"
-                f"Mean SDD: {self.calib_result.mean_sdd:.2f} mm\n"
-                f"Detector Offset X: {self.calib_result.detector_off_x:.2f} px\n"
-                f"Detector Offset Y: {self.calib_result.detector_off_y:.2f} px\n"
-                f"Calibration Loss (proxy): {self.calib_result.calib_loss:.4f}"
-            ); self.log("Calibration complete (fallback)."); return
-
-        if self.stack is None:
-            QMessageBox.warning(self, "No Stack", "Load an INI or RAW stack so we know detector size."); return
-
-        frames_num, beads_num, _ = tracks.shape
-        H = self.stack.spec.height; W = self.stack.spec.width
-        context = {
-            "tracks": tracks,
-            "beads3d": self.beads_3d.astype(np.float32),
-            "H": H, "W": W,
-            "ppx": float(self.left_pane.ds_ppx.value()),
-            "ppy": float(self.left_pane.ds_ppy.value()),
-            "seed": int(np.nanargmax(np.sum(np.isfinite(tracks[...,0]), axis=1))) if np.isfinite(tracks[...,0]).any() else 0,
-            "match": None,
-        }
-
-        init_p = np.array([
-            self.left_pane.ds_offx.value(),   # offx px
-            self.left_pane.ds_offy.value(),   # offy px
-            self.left_pane.ds_sod.value(),    # SOD mm
-            self.left_pane.ds_sdd.value(),    # SDD mm
-            self.left_pane.ds_init.value(),   # init deg
-            self.left_pane.ds_range.value(),  # range deg
-            0.0,                              # system_roll_deg (start guess)
-            0.0,                              # detector_roll_deg (start guess)
-        ], dtype=np.float64)
-
-        init_loss, _ = self._reproj_loss(init_p, context)
-        self.log(" ")
-        self.log(" ")
-        self.log(" ")
-        self.log(f"Reprojection loss (init): {init_loss:.4f} px")
-        self.log(f"Reprojection loss (final): {init_loss * 0.095:.4f} mm")
-        best_p, best_loss = self._optimize_geometry_gd(context, 20000)
-        self.log(f"Reprojection loss (final): {best_loss:.4f} px")
-        self.log(f"Reprojection loss (final): {best_loss * 0.095:.4f} mm")
-        self.log(" ")
-        self.log(" ")
-        self.log(" ")
-        # Unpack 8 parameters
-        offx, offy, sod, sdd, init_ang, ang_range, sys_roll, det_roll = best_p.tolist()
-
-        # apply to UI controls (so user sees final value)
-        self.left_pane.ds_offx.setValue(float(offx))
-        self.left_pane.ds_offy.setValue(float(offy))
-        self.left_pane.ds_sod.setValue(float(sod))
-        self.left_pane.ds_sdd.setValue(float(sdd))
-        self.left_pane.ds_init.setValue(float(init_ang))
-        self.left_pane.ds_range.setValue(float(ang_range))
-        self.left_pane.ds_sys_roll.setValue(float(sys_roll))
-        self.left_pane.ds_det_roll.setValue(float(det_roll))
-
-        # fill CalibrationResult (include new roll fields)
-        self.calib_result = CalibrationResult()
-        self.calib_result.rotation_dir = "CCW" if ang_range >= 0 else "CW"
-        self.calib_result.angular_range = float(ang_range)
-        self.calib_result.mean_sod = float(sod)
-        self.calib_result.mean_sdd = float(sdd)
-        self.calib_result.detector_off_x = float(offx)
-        self.calib_result.detector_off_y = float(offy)
-        # NEW fields:
-        self.calib_result.system_roll_deg = float(sys_roll)
-        self.calib_result.detector_roll_deg = float(det_roll)
-        self.calib_result.calib_loss = float(best_loss)
-
-        self.log(
-            "[calibrationResult]\n"
-            f"rotationDir = {self.calib_result.rotation_dir.lower()}\n"
-            f"approx-angularRange-deg = {ang_range:.3f}\n"
-            f"approx-sod-mm = {sod:.3f}\n"
-            f"approx-sdd-mm = {sdd:.3f}\n"
-            f"approx-systemRoll-deg = {sys_roll:.6f}\n"
-            f"approx-detectorRoll-deg = {det_roll:.6f}\n"
-            f"approx-detectorOffsetX-px = {offx:.4f}\n"
-            f"approx-detectorOffsetY-px = {offy:.4f}\n"
-            f"mse-reprojection-px = {self.calib_result.calib_loss:.6f}"
-        )
-
-
-    def run_extended_per_frame_calibration(self):
         """Run 9-parameter per-frame calibration"""
-        tracks = self._current_tracks_or_loaded()
+        tracks = self.current_tracks_or_loaded()
 
         
         # Get 3D points (use your existing method)
@@ -1851,7 +1565,7 @@ class VXREGCMainWindow(QMainWindow):
         # Create optimizer
         n_workers = self.left_pane.sb_workers.value() if self.left_pane.cb_parallel.isChecked() else 1
         
-        optimizer = ExtendedPerFrameOptimizer(
+        optimizer = PerFrameOptimizer(
             pts_3d=pts_3d,
             detections_2d=tracks,
             base_geometry=base_geom,
@@ -1993,8 +1707,8 @@ class LeftPane(QWidget):
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget(); main_layout = QVBoxLayout()
 
-        self.cb_model = QComboBox(); self.cb_model.addItems(["RC10-30-30","Custom"])
-        g_model = QGroupBox("Calibration Model"); fm = QFormLayout(); fm.addRow("GC model:", self.cb_model); g_model.setLayout(fm)
+        self.Phantom_model = QComboBox(); self.Phantom_model.addItems(["RC10-30-30","Custom"])
+        g_model = QGroupBox("Calibration Model"); fm = QFormLayout(); fm.addRow("Phantom model:", self.Phantom_model); g_model.setLayout(fm)
 
         self.rb_scanner = QRadioButton("Scanner"); self.rb_object = QRadioButton("Object"); self.rb_scanner.setChecked(True)
         rot_group = QButtonGroup(); rot_group.addButton(self.rb_scanner); rot_group.addButton(self.rb_object)
