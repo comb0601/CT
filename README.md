@@ -142,10 +142,3 @@ python VXREGC/main.py
 - Geometric parameters (INI)
 - Detection results (CSV)
 
-## Contributing
-
-When contributing to this project:
-1. Follow the existing code style
-2. Add appropriate documentation
-3. Test thoroughly with various datasets
-4. Update requirements if adding new dependencies
